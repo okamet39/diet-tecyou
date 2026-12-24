@@ -480,5 +480,456 @@ function renderReview(){
 window.addEventListener('resize',()=>{if(!$('Review').hidden)renderReview()});
 goToday();
 </script>
+ 
+<script>
+(()=>{
+'use strict';
+const config={
+apiKey:"AIzaSyB-F3nmGLpqaVENZYpHC_JAv8ltVREfhn0",
+authDomain:"diet-tecyou.firebaseapp.com",
+projectId:"diet-tecyou",
+storageBucket:"diet-tecyou.firebasestorage.app",
+messagingSenderId:"82428610774",
+appId:"1:82428610774:web:bf2e8b26a2f139f7042177"
+};
+const VERSION="13.5.1";
+const CDN="https://www.gstatic.com/firebasejs/"+VERSION+"/";
+const copy=x=>JSON.parse(JSON.stringify(x));
+const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const uid=()=>crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2);
+const originalPersist=persist,originalGoals=saveGoals;
+const wrapper=document.createElement('div');
+wrapper.className='card';
+wrapper.innerHTML='<h2>☁️ データの同期</h2><p id="syncAccount" class="muted"></p><p id="syncStatus" role="status" aria-live="polite">接続を確認しています…</p><div class="row"><button id="syncLogin" class="primary" disabled>Googleでログイン</button><button id="syncLogout" hidden>ログアウト</button><button id="syncRetry" hidden>再試行</button></div><button id="syncImport" style="width:100%;margin-top:10px" hidden>この端末の以前の記録を取り込む</button><p id="syncHelp" class="muted">同じGoogleアカウントでログインすると記録と目標を共有できます。</p>';
+const main=document.querySelector('main');
+main.insertBefore(wrapper,main.querySelector('nav'));
+const style=document.createElement('style');
+style.textContent='main.syncLocked>nav,main.syncLocked>section{display:none!important}#syncStatus{font-size:13px;margin:8px 0}#syncAccount{overflow-wrap:anywhere}#syncStatus[data-error="1"]{color:#a05d65}';
+document.head.append(style);
+const lock=x=>main.classList.toggle('syncLocked',x);
+const status=(s,error=false)=>{$('syncStatus').textContent=s;$('syncStatus').dataset.error=error?'1':'0'};
+const safeRead=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key)||'null')??fallback}catch{return fallback}};
+const safeSave=(key,value)=>{try{localStorage.setItem(key,JSON.stringify(value));return true}catch{return false}};
+let A,F,auth,store,user=null,stop=[],generation=0,timerSync=null,busy=false,ready=false,failed=false;
+let remote={},remoteGoals={},queue=[],shadow={},shadowGoals={},cacheKey='',gotDays=false,gotGoals=false,imported=false;
+const fields2=['weight','steps','exercise','exerciseNote','points','snackNote','memo'];
+const goalKeys=['kcal','protein','fat','carbs'];
+
+function normMeal(m){
+ return {id:typeof m.id==='string'&&m.id?m.id:uid(),meal:m.meal,food:String(m.food||''),...Object.fromEntries(goalKeys.map(k=>[k,num(m[k])]))};
+}
+function normDay(r={}){
+ const x={};
+ for(const k of fields2){if(r[k]!==undefined&&r[k]!==null)x[k]=String(r[k])}
+ x.meals=mealsFor(r).map(normMeal);
+ return x;
+}
+function normalizedDays(raw){
+ const result={};
+ for(const [d,r] of Object.entries(raw||{})){
+  if(validDate(d)&&r&&typeof r==='object')result[d]=normDay(r)
+ }
+ return result;
+}
+function normGoals(g={}){
+ return Object.fromEntries(goalKeys.map(k=>[k,num(g[k])]));
+}
+const fingerprint=m=>JSON.stringify([m.meal,m.food,...goalKeys.map(k=>num(m[k]))]);
+
+function applyDay(base,op){
+ const result=normDay(base||{});
+ for(const [k,v] of Object.entries(op.fields||{})){
+  if(!op.migrate||result[k]===undefined||result[k]==='')result[k]=v;
+ }
+ const removed=new Set(op.remove||[]);
+ result.meals=result.meals.filter(m=>!removed.has(m.id));
+ for(const m of op.upsert||[]){
+  if(op.migrate&&result.meals.some(x=>fingerprint(x)===fingerprint(m)))continue;
+  const i=result.meals.findIndex(x=>x.id===m.id);
+  if(i<0)result.meals.push(copy(m));else result.meals[i]=copy(m);
+ }
+ return result;
+}
+function applyGoals(base,op){
+ const result=normGoals(base);
+ for(const [k,v] of Object.entries(op.fields||{})){
+  if(!op.migrate||result[k]===null)result[k]=v;
+ }
+ return result;
+}
+function view(){
+ let days=copy(remote),gs=copy(remoteGoals);
+ for(const op of queue){
+  if(op.kind==='goals')gs=applyGoals(gs,op);
+  else days[op.date]=applyDay(days[op.date],op);
+ }
+ return {days,gs};
+}
+function saveCache(){
+ return safeSave(cacheKey,{remote,remoteGoals,queue,imported});
+}
+function refreshUI(){
+ if(!current)return;
+ const r=record();
+ for(const k of fields2){
+  if(document.activeElement!==$(k))$(k).value=r[k]??''
+ }
+ renderMeals();updateTotals();
+ if(!$('Review').hidden)renderReview();
+ if(!$('Settings').hidden){
+  for(const k of goalKeys){
+   const el=$('goal'+k[0].toUpperCase()+k.slice(1));
+   if(document.activeElement!==el)el.value=goals[k]??''
+  }
+ }
+}
+function compose(render=true){
+ const v=view();
+ db=v.days;goals=v.gs;shadow=copy(db);shadowGoals=copy(goals);
+ if(render)refreshUI();
+}
+function label(){
+ if(!user)return;
+ $('syncRetry').hidden=!failed&&!queue.length;
+ $('syncImport').hidden=!ready||imported||!hasGuest();
+ if(failed)status('同期できていません。記録を端末に保持しています。再試行してください。',true);
+ else if(!gotDays||!gotGoals)status(queue.length?'端末に保存済み・接続確認中':'クラウドの接続を確認しています…');
+ else if(queue.length)status('端末に保存済み・クラウド同期待ち（'+queue.length+'件）');
+ else status('☁️ クラウド同期済み');
+}
+function hasGuest(){
+ return Object.values(safeRead(KEY,{})).some(r=>r&&recorded(r))||
+ Object.values(safeRead(GOALKEY,{})).some(x=>num(x)!==null);
+}
+function appendOps(ops){
+ if(!ops.length)return true;
+ const previous=queue;
+ queue=[...queue,...ops];
+ if(!saveCache()){
+  queue=previous;
+  status('端末への保存に失敗しました。変更は保存されていません。',true);
+  return false
+ }
+ compose(false);label();schedule();
+ return true;
+}
+function dayDiff(before,after){
+ const old=before||{meals:[]},next=after||{meals:[]},out={};
+ for(const k of fields2){
+  if((old[k]??'')!==(next[k]??''))out[k]=next[k]??''
+ }
+ const oldMeals=new Map((old.meals||[]).map(m=>[m.id,m]));
+ const newMeals=new Map((next.meals||[]).map(m=>[m.id,m]));
+ return {
+  fields:out,
+  upsert:[...newMeals.values()].filter(m=>!equal(m,oldMeals.get(m.id))),
+  remove:[...oldMeals.keys()].filter(id=>!newMeals.has(id))
+ };
+}
+function persistCloud(){
+ if(!user)return originalPersist();
+ if(!ready){
+  status('接続を確認中です。まだ保存できません。',true);
+  return false
+ }
+ const next=normalizedDays(db),ops=[];
+ for(const d of new Set([...Object.keys(next),...Object.keys(shadow)])){
+  const diff=dayDiff(shadow[d],next[d]);
+  if(Object.keys(diff.fields).length||diff.upsert.length||diff.remove.length){
+   ops.push({id:uid(),kind:'day',date:d,...diff});
+  }
+ }
+ if(!appendOps(ops)){
+  db=copy(shadow);refreshUI();return false
+ }
+ return true;
+}
+persist=persistCloud;
+
+const oldSaveMeal=saveMeal,oldOpenMeal=openMeal;
+let editingId=null;
+
+openMeal=function(i=-1){
+ editingId=i>=0?mealsFor(record())[i]?.id||null:null;
+ return oldOpenMeal(i)
+};
+
+saveMeal=function(){
+ if(!user)return oldSaveMeal();
+ const m={meal:$('mealType').value,food:$('mealFood').value.trim()};
+ if(!m.food){
+  alert('食べたものを入力してください。');return
+ }
+ for(const k of goalKeys){
+  const v=$('meal'+k[0].toUpperCase()+k.slice(1)).value;
+  if(v!==''&&num(v)===null){
+   alert('栄養素は0以上の数値で入力してください。');return
+  }
+  m[k]=num(v);
+ }
+ const r=record(),list=mealsFor(r).slice();
+ const index=editingId?list.findIndex(x=>x.id===editingId):-1;
+ if(editing>=0&&index<0){
+  alert('別の端末でこの食事が削除されました。もう一度追加してください。');return
+ }
+ m.id=index>=0?list[index].id:uid();
+ if(index<0)list.push(m);else list[index]=m;
+ r.meals=list;db[current]=r;
+ if(persist()){
+  notice('端末に保存しました・同期中');
+  closeMeal();renderMeals();updateTotals()
+ }
+};
+
+saveGoals=function(){
+ if(!user)return originalGoals();
+ if(!ready)return;
+ const patch={};
+ for(const k of goalKeys){
+  const v=$('goal'+k[0].toUpperCase()+k.slice(1)).value;
+  if(v!==''&&!(num(v)>0)){
+   alert('目標値は正の数で入力してください');return
+  }
+  if(num(v)!==num(shadowGoals[k]))patch[k]=num(v);
+ }
+ if(appendOps(Object.keys(patch).length?[{id:uid(),kind:'goals',fields:patch}]:[])){
+  updateTotals();notice('目標を端末に保存しました・同期中');
+ }
+};
+
+function importGuest(){
+ if(!user||!ready||imported||!hasGuest())return;
+ if(!confirm('この端末の以前の記録・目標を、ログイン中のGoogleアカウントに取り込みますか？ クラウドの既存項目は優先されます。'))return;
+ const old=safeRead(KEY,{}),g=safeRead(GOALKEY,{}),ops=[];
+ for(const [d,r] of Object.entries(old)){
+  if(!validDate(d)||!r||!recorded(r))continue;
+  const n=normDay(r),f={};
+  for(const k of fields2){
+   if(n[k]!==undefined&&n[k]!=='')f[k]=n[k]
+  }
+  ops.push({id:uid(),kind:'day',date:d,fields:f,upsert:n.meals,remove:[],migrate:true});
+ }
+ const patch={};
+ for(const k of goalKeys){
+  if(num(g[k])!==null)patch[k]=num(g[k])
+ }
+ if(Object.keys(patch).length){
+  ops.push({id:uid(),kind:'goals',fields:patch,migrate:true})
+ }
+ if(appendOps(ops)){
+  imported=true;saveCache();refreshUI();label();
+  notice('以前の記録を取り込みました・同期中')
+ }
+}
+
+function schedule(){
+ clearTimeout(timerSync);
+ timerSync=setTimeout(flush,700);
+}
+
+async function flush(){
+ if(!user||!ready||busy||!queue.length)return;
+ const epoch=generation,who=user.uid;
+ busy=true;failed=false;label();
+ try{
+  while(queue.length&&epoch===generation){
+   const first=queue[0],kind=first.kind,d=first.date;
+   const group=queue.filter(o=>o.kind===kind&&(kind==='goals'||o.date===d));
+   const ids=new Set(group.map(o=>o.id));
+   const ref=kind==='goals'
+    ?F.doc(store,'users',who,'settings','goals')
+    :F.doc(store,'users',who,'records',d);
+   const result=await F.runTransaction(store,async tx=>{
+    const snap=await tx.get(ref);
+    let value=snap.exists()?snap.data():{};
+    for(const op of group){
+     value=kind==='goals'?applyGoals(value,op):applyDay(value,op)
+    }
+    tx.set(ref,value);return value;
+   });
+   if(epoch!==generation)return;
+   if(kind==='goals')remoteGoals=normGoals(result);
+   else remote[d]=normDay(result);
+   queue=queue.filter(o=>!ids.has(o.id));
+   saveCache();compose();label();
+  }
+ }catch(e){
+  if(epoch===generation){
+   failed=true;label();
+   console.warn('Firebase sync:',e.code||e.message)
+  }
+ }finally{
+  if(epoch===generation){
+   busy=false;label();
+   if(queue.length&&!failed)schedule()
+  }
+ }
+}
+
+function errorText(e){
+ const code=e.code||'';
+ if(code.includes('unauthorized-domain'))return 'Firebaseの承認済みドメインに、このサイトのドメインを追加してください。';
+ if(code.includes('popup'))return 'ログイン画面が開けませんでした。ポップアップを許可して再試行してください。';
+ if(code.includes('permission-denied'))return 'データへのアクセスが拒否されました。Firestoreのセキュリティルールを確認してください。';
+ if(code.includes('operation-not-allowed'))return 'FirebaseでGoogleログインを有効にしてください。';
+ return '接続に失敗しました。通信環境を確認して再試行してください。';
+}
+
+function initReady(){
+ if(!gotDays||!gotGoals)return;
+ ready=true;failed=false;lock(false);
+ saveCache();compose();label();schedule();
+}
+
+function switchUser(u){
+ generation++;
+ const epoch=generation;
+ stop.forEach(f=>f());
+ stop=[];
+ clearTimeout(timerSync);
+ user=u;busy=false;ready=false;failed=false;
+ gotDays=false;gotGoals=false;imported=false;
+
+ $('syncLogin').hidden=!!u;
+ $('syncLogin').disabled=false;
+ $('syncLogout').hidden=!u;
+ $('syncRetry').hidden=true;
+ $('syncImport').hidden=true;
+ $('syncAccount').textContent=u
+  ?'ログイン中：'+(u.email||u.displayName||'Googleアカウント')
+  :'ログインしていません';
+
+ closeMeal();
+ $('importText').value='';
+
+ if(!u){
+  db=safeRead(KEY,{});
+  goals=safeRead(GOALKEY,{});
+  remote={};remoteGoals={};
+  queue=[];shadow={};shadowGoals={};
+  loadDay();lock(false);
+  status('端末内保存モード。同期するにはGoogleでログインしてください。');
+  return;
+ }
+
+ lock(true);
+ status('クラウドの記録を読み込んでいます…');
+ cacheKey=KEY+'-sync-v1-'+u.uid;
+ const cached=safeRead(cacheKey,null);
+ remote=normalizedDays(cached?.remote||{});
+ remoteGoals=normGoals(cached?.remoteGoals||{});
+ queue=Array.isArray(cached?.queue)?cached.queue:[];
+ imported=!!cached?.imported;
+ db={};goals={};
+
+ const fail=e=>{
+  if(epoch!==generation)return;
+  failed=true;
+  $('syncRetry').hidden=false;
+  status(errorText(e),true)
+ };
+
+ const c=F.collection(store,'users',u.uid,'records');
+ const g=F.doc(store,'users',u.uid,'settings','goals');
+
+ stop.push(F.onSnapshot(c,{includeMetadataChanges:true},snap=>{
+  if(epoch!==generation||snap.metadata.fromCache)return;
+  const next={};
+  snap.forEach(d=>{
+   if(validDate(d.id))next[d.id]=normDay(d.data())
+  });
+  remote=next;
+  gotDays=true;
+  if(ready){
+   saveCache();compose();
+   if(gotDays&&gotGoals)failed=false;
+   label();
+   if(queue.length)schedule()
+  }else initReady();
+ },fail));
+
+ stop.push(F.onSnapshot(g,{includeMetadataChanges:true},snap=>{
+  if(epoch!==generation||snap.metadata.fromCache)return;
+  remoteGoals=normGoals(snap.exists()?snap.data():{});
+  gotGoals=true;
+  if(ready){
+   saveCache();compose();
+   if(gotDays&&gotGoals)failed=false;
+   label();
+   if(queue.length)schedule()
+  }else initReady();
+ },fail));
+
+ if(cached){
+  ready=true;lock(false);compose();label();
+  if(queue.length)schedule()
+ }
+}
+
+$('syncLogin').onclick=async()=>{
+ if(!auth)return;
+ $('syncLogin').disabled=true;
+ try{
+  await A.signInWithPopup(auth,new A.GoogleAuthProvider())
+ }catch(e){
+  status(errorText(e),true)
+ }finally{
+  $('syncLogin').disabled=false
+ }
+};
+
+$('syncLogout').onclick=async()=>{
+ if(queue.length&&!confirm('未同期の記録があります。この端末に保留したままログアウトしますか？ 同じアカウントで再ログインすると再試行されます。'))return;
+ try{
+  await A.signOut(auth)
+ }catch(e){
+  status(errorText(e),true)
+ }
+};
+
+$('syncRetry').onclick=()=>{
+ if(user&&ready&&gotDays&&gotGoals&&queue.length){
+  failed=false;flush();label()
+ }else location.reload()
+};
+
+$('syncImport').onclick=importGuest;
+
+window.addEventListener('online',()=>{
+ if(user&&ready){failed=false;flush()}
+});
+
+window.addEventListener('offline',()=>{
+ if(user){failed=true;label()}
+});
+
+lock(true);
+
+(async()=>{
+ try{
+  const [app,a,f]=await Promise.all([
+   import(CDN+'firebase-app.js'),
+   import(CDN+'firebase-auth.js'),
+   import(CDN+'firebase-firestore.js')
+  ]);
+  A=a;F=f;
+  const firebase=app.initializeApp(config);
+  auth=A.getAuth(firebase);
+  store=F.getFirestore(firebase);
+  await A.setPersistence(auth,A.browserLocalPersistence);
+  A.onAuthStateChanged(auth,switchUser,e=>{
+   lock(false);
+   status(errorText(e),true)
+  });
+ }catch(e){
+  lock(false);
+  status('Firebaseに接続できません。端末内保存は引き続き使えます。',true);
+  $('syncRetry').hidden=false;
+  console.warn('Firebase initialization:',e.message)
+ }
+})();
+})();
+</script>
+
 </body>
 </html>
